@@ -19,6 +19,7 @@ import { Policy, PolicyStatement } from 'aws-cdk-lib/aws-iam';
 import { Code, LayerVersion, Runtime, Architecture } from 'aws-cdk-lib/aws-lambda';
 import { Duration, Stack } from 'aws-cdk-lib';
 import { existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 /**
@@ -118,6 +119,15 @@ storageCfn.cfnBucket.lifecycleConfiguration = {
 // sharp (native) and a font come from a layer built by scripts/build-sharp-layer.mjs.
 // Without it the function still deploys; it answers "not available yet".
 const sharpLayerDir = fileURLToPath(new URL('./layers/sharp', import.meta.url));
+if (!existsSync(sharpLayerDir)) {
+  // A clean checkout (the Amplify build) has no layer yet: build it here so no
+  // build-settings change is needed. Needs npm and network access, like the build itself.
+  try {
+    execFileSync(process.execPath, [fileURLToPath(new URL('./scripts/build-sharp-layer.mjs', import.meta.url))], { stdio: 'inherit' });
+  } catch (err) {
+    console.warn('Could not build the sharp layer:', err);
+  }
+}
 const viewCfn = backend.viewCertificateFn.resources.cfnResources.cfnFunction;
 if (existsSync(sharpLayerDir)) {
   const layer = new LayerVersion(Stack.of(backend.viewCertificateFn.resources.lambda), 'SharpLayer', {
