@@ -33,6 +33,7 @@ const transporter = nodemailer.createTransport({
 const CODE_MINUTES = 10;
 const RESEND_SECONDS = 30;
 const MAX_TRIES = 5;
+const VERIFIED_HOURS = 12;
 
 /** Test accounts have no real inbox, so they can't receive a code. */
 const EXEMPT = (process.env.TWOFA_EXEMPT_EMAILS || '').toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
@@ -61,12 +62,15 @@ export const handler: Schema['loginCode']['functionHandler'] = async (event) => 
 
     const { data: row } = await client.models.TwoFactor.get({ sub: caller.sub });
 
-    if (action === 'status') return ok({ enabled: !!row?.enabled });
+    if (action === 'status') {
+      const verified = !!row?.verifiedUntil && Date.parse(row.verifiedUntil) > Date.now();
+      return ok({ enabled: !!row?.enabled, verified });
+    }
 
     if (action === 'send') {
       if (purpose === 'signin' && !row?.enabled) return refuse('Extra sign-in protection is off for this account.');
       const sentAt = row?.codeSentAt ? Date.parse(row.codeSentAt) : 0;
-      if (Date.now() - sentAt < RESEND_SECONDS * 1000) return refuse(`Please wait a few seconds before asking for another code.`);
+      if (Date.now() - sentAt < RESEND_SECONDS * 1000) return refuse('Please wait a little before asking for another code.');
       if (!account.email) return refuse('No email address is on file for this account.');
       const fresh = String(randomInt(0, 1_000_000)).padStart(6, '0');
       const fields = {
@@ -89,9 +93,12 @@ export const handler: Schema['loginCode']['functionHandler'] = async (event) => 
         return refuse('That code is not right. Please check it and try again.');
       }
       const enabled = purpose === 'enable' ? true : purpose === 'disable' ? false : !!row.enabled;
-      // One use only.
-      await client.models.TwoFactor.update({ sub: caller.sub, enabled, codeHash: '', codeExpires: '', attempts: 0 });
-      return ok({ verified: true, enabled });
+      // One use only. The stamp is what staff-facing functions check (see
+      // secondFactorOk in shared/parish.ts): the server, not the browser, knows the code was entered.
+      const verifiedUntil = new Date(Date.now() + VERIFIED_HOURS * 3_600_000).toISOString();
+      const saved = await client.models.TwoFactor.update({ sub: caller.sub, enabled, codeHash: '', codeExpires: '', attempts: 0, verifiedUntil });
+      if (saved.errors?.length) { console.error(saved.errors); return refuse('Something went wrong. Please try again.'); }
+      return ok({ verified: true, enabled, verifiedUntil });
     }
 
     return refuse('Unsupported action');

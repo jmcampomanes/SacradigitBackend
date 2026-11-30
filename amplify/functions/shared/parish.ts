@@ -54,6 +54,21 @@ export function callerOf(identity: unknown): Caller | null {
   return sub && username ? { sub, username, owner: `${sub}::${username}` } : null;
 }
 
+/**
+ * Server-side check for the emailed sign-in code. False only when this account
+ * turned the protection on AND has no unexpired stamp from loginCode verify
+ * (TwoFactor.verifiedUntil, 12 h). Accounts without the protection, and test
+ * accounts that can't turn it on, pass. Staff-facing functions call this before
+ * doing anything; a staff member who skipped the code in the browser is refused.
+ * Fails closed when the row can't be read.
+ */
+export async function secondFactorOk(client: DataClient, caller: Caller): Promise<boolean> {
+  const res = await client.models.TwoFactor.get({ sub: caller.sub });
+  if (res.errors?.length) { console.error('secondFactorOk: read failed', JSON.stringify(res.errors)); return false; }
+  if (!res.data?.enabled) return true;
+  return !!res.data.verifiedUntil && Date.parse(res.data.verifiedUntil) > Date.now();
+}
+
 /** Older rows can hold just one half of the owner value. */
 export const ownsRow = (row: { owner?: string | null }, caller: Caller) => {
   const [first, second] = String(row.owner ?? '').split('::');

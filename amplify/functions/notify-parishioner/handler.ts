@@ -7,7 +7,7 @@ import { CognitoIdentityProviderClient, AdminGetUserCommand } from '@aws-sdk/cli
 import type { Schema } from '../../data/resource';
 import { env } from '$amplify/env/notifyParishioner';
 import { EMAIL_RE, KIND_BUILDERS, clean, cleanLines, type BuilderInput, type Kind } from './emails';
-import { callerOf, claimLogSlot, listAll } from '../shared/parish';
+import { callerOf, claimLogSlot, listAll, secondFactorOk } from '../shared/parish';
 
 const { resourceConfig, libraryOptions } = await getAmplifyDataClientConfig(env);
 Amplify.configure(resourceConfig, libraryOptions);
@@ -100,6 +100,15 @@ export const handler: Schema['notifyParishioner']['functionHandler'] = async (ev
   if (!build) return { success: false, error: 'Unsupported notification kind' };
 
   const identity = (event.identity ?? null) as AppSyncIdentityCognito | null;
+
+  // Staff who turned on the emailed sign-in code must have entered it: the
+  // server checks, not the browser. (The two courtesy kinds work before sign-in.)
+  const staffCaller = callerOf(identity);
+  if (kind !== 'signup-code' && kind !== 'password-reset' && isStaff(identity) && staffCaller) {
+    if (!(await secondFactorOk(client, staffCaller))) {
+      return { success: false, error: 'Please confirm your sign-in code again to continue.' };
+    }
+  }
 
   // The pool signs in with email, so usernames are generated IDs: a record's
   // owner is "<id>::<id>" and carries no email. Staff pass that owner ID as

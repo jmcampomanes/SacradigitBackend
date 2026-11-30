@@ -4,3 +4,6 @@ node_modules
 .amplify
 amplify_outputs*
 amplifyconfiguration*
+
+# built by amplify/scripts/build-sharp-layer.mjs
+amplify/layers/

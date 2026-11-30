@@ -13,8 +13,13 @@ import { takeOverSlotFn } from './functions/take-over-slot/resource';
 import { verifyRecordFn } from './functions/verify-record/resource';
 import { submitCertificateRequestFn } from './functions/submit-certificate-request/resource';
 import { loginCodeFn } from './functions/login-code/resource';
+import { purgeArchive } from './functions/purge-archive/resource';
+import { viewCertificateFn } from './functions/view-certificate/resource';
 import { Policy, PolicyStatement } from 'aws-cdk-lib/aws-iam';
-import { Stack } from 'aws-cdk-lib';
+import { Code, LayerVersion, Runtime, Architecture } from 'aws-cdk-lib/aws-lambda';
+import { Duration, Stack } from 'aws-cdk-lib';
+import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 /**
  * Roles are the Cognito groups admin / staff / itech / media, created by
@@ -38,6 +43,8 @@ const backend = defineBackend({
   verifyRecordFn,
   submitCertificateRequestFn,
   loginCodeFn,
+  purgeArchive,
+  viewCertificateFn,
 });
 
 // Leave the user pool's attribute schema out of the template, matching the
@@ -65,13 +72,65 @@ for (const fn of [backend.sendBookingEmail]) {
 for (const fn of [
   backend.notifyParishioner, backend.createServiceRequestFn, backend.submitDonationFn,
   backend.submitMassIntentionsFn, backend.volunteerForSlotFn, backend.takeOverSlotFn, backend.verifyRecordFn,
-  backend.submitCertificateRequestFn, backend.loginCodeFn,
+  backend.submitCertificateRequestFn, backend.loginCodeFn, backend.viewCertificateFn,
 ]) {
   fn.addEnvironment('USER_POOL_ID', backend.auth.resources.userPool.userPoolId);
   fn.resources.lambda.addToRolePolicy(new PolicyStatement({
     actions: ['cognito-idp:AdminGetUser'],
     resources: [backend.auth.resources.userPool.userPoolArn],
   }));
+}
+
+/* ---- Recycle Bin and watermarked certificates: S3 access ----
+   Granted here, on the functions' own roles (data stack), not through
+   storage/resource.ts: a grant from there makes the data and storage stacks
+   depend on each other. Storage only depends on auth, so data -> storage is safe. */
+const { bucket: filesBucket, cfnResources: storageCfn } = backend.storage.resources;
+
+// purgeArchive: delete only in the folders a CloudFile.url can point at (the handler checks the same list).
+backend.purgeArchive.addEnvironment('BUCKET_NAME', filesBucket.bucketName);
+backend.purgeArchive.resources.lambda.addToRolePolicy(new PolicyStatement({
+  actions: ['s3:DeleteObject'],
+  resources: [`${filesBucket.bucketArn}/cloudFiles/*`, `${filesBucket.bucketArn}/announcements/*`],
+}));
+
+// viewCertificate: read certificates (and its own stamped copies, to sign a link), write only certificateViews/.
+backend.viewCertificateFn.addEnvironment('BUCKET_NAME', filesBucket.bucketName);
+backend.viewCertificateFn.resources.lambda.addToRolePolicy(new PolicyStatement({
+  actions: ['s3:GetObject'],
+  resources: [`${filesBucket.bucketArn}/certificateUploads/*`, `${filesBucket.bucketArn}/certificateViews/*`],
+}));
+backend.viewCertificateFn.resources.lambda.addToRolePolicy(new PolicyStatement({
+  actions: ['s3:PutObject'],
+  resources: [`${filesBucket.bucketArn}/certificateViews/*`],
+}));
+
+// Stamped copies are throwaway: S3 removes them after a day.
+storageCfn.cfnBucket.lifecycleConfiguration = {
+  rules: [{
+    id: 'expire-certificate-views',
+    status: 'Enabled',
+    prefix: 'certificateViews/',
+    expirationInDays: 1,
+  }],
+};
+
+// sharp (native) and a font come from a layer built by scripts/build-sharp-layer.mjs.
+// Without it the function still deploys; it answers "not available yet".
+const sharpLayerDir = fileURLToPath(new URL('./layers/sharp', import.meta.url));
+const viewCfn = backend.viewCertificateFn.resources.cfnResources.cfnFunction;
+if (existsSync(sharpLayerDir)) {
+  const layer = new LayerVersion(Stack.of(backend.viewCertificateFn.resources.lambda), 'SharpLayer', {
+    code: Code.fromAsset(sharpLayerDir),
+    compatibleRuntimes: [Runtime.NODEJS_20_X, Runtime.NODEJS_22_X],
+    compatibleArchitectures: [Architecture.X86_64],
+    description: 'sharp (linux x64) and DejaVu Sans for the certificate watermark',
+  });
+  viewCfn.addPropertyOverride('Layers', [layer.layerVersionArn]);
+  backend.viewCertificateFn.addEnvironment('FONTCONFIG_PATH', '/opt/fonts');
+} else {
+  console.warn('amplify/layers/sharp is missing: run "node amplify/scripts/build-sharp-layer.mjs". viewCertificate will not work until it is built.');
+  viewCfn.addPropertyDeletionOverride('Layers'); // drop the placeholder ARN
 }
 
 // A verified Parish Server signs in through the "server" group's IAM role, which

@@ -15,12 +15,20 @@ export const handler: Schema['submitDonation']['functionHandler'] = async (event
   const caller = callerOf(event.identity);
   if (!caller) return refuse('Please sign in again.');
   const { amount, method, purpose, date, anonymous, referenceNumber } = event.arguments;
+  const goalId = text(event.arguments.goalId, 100);
 
   try {
     if (!(amount > 0)) return refuse('Please enter an amount.');
-    const fund = text(purpose);
+    let fund = text(purpose);
 
-    if (fund) {
+    if (goalId) {
+      // The goal decides the purpose: whatever the browser sent is ignored, so a
+      // renamed goal keeps its total.
+      const goal = (await client.models.DonationGoal.get({ id: goalId })).data;
+      if (!goal) return refuse('That fund could not be found. Please choose another.');
+      if (goal.active === false) return refuse('That fund is closed. Please choose another.');
+      fund = text(goal.name);
+    } else if (fund) {
       const goals = await listAll((nextToken) => client.models.DonationGoal.list({
         filter: { name: { eq: fund } }, limit: 1000, nextToken,
       }));
@@ -33,6 +41,7 @@ export const handler: Schema['submitDonation']['functionHandler'] = async (event
       amount,
       method: text(method, 40),
       purpose: fund,
+      goalId: goalId || undefined,
       date: isoDate(date) || manilaDate(),
       anonymous: !!anonymous,
       status: 'submitted',

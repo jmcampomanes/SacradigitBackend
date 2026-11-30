@@ -22,6 +22,8 @@ import { verifyRecordFn } from '../functions/verify-record/resource';
 import { submitCertificateRequestFn } from '../functions/submit-certificate-request/resource';
 import { loginCodeFn } from '../functions/login-code/resource';
 import { voidUnpaid } from '../functions/void-unpaid/resource';
+import { purgeArchive } from '../functions/purge-archive/resource';
+import { viewCertificateFn } from '../functions/view-certificate/resource';
 
 /**
  * Role-based access. Roles are Cognito groups (see auth/resource.ts):
@@ -221,6 +223,7 @@ const schema = a.schema({
     anonymous: a.boolean().default(false),
     status: a.string(),          // 'submitted' | 'verified' | 'rejected'; empty = older, counts as verified
     referenceNumber: a.string(),
+    goalId: a.string(),          // DonationGoal.id, set by submitDonation; older rows match goals by purpose name
     owner: a.string(),           // explicit: see MassIntention.owner
   }).authorization(allow => [
     allow.owner(),
@@ -348,10 +351,33 @@ const schema = a.schema({
     codeExpires: a.string(),
     codeSentAt: a.string(),
     attempts: a.integer(),
+    verifiedUntil: a.string(),   // ISO time, set by loginCode verify (now + 12 h); staff-facing functions refuse after it when enabled
   }).identifier(['sub'])
     // No browser access at all: the empty group matches nobody. The loginCode
     // function reaches it through the schema-level allow.resource rule.
     .authorization(allow => [allow.groups(['no-browser-access'])]),
+
+  // ---------- Recycle Bin (30-day archive) ----------
+
+  // Before the browser deletes a record it saves a full copy here. Staff can
+  // restore it for 30 days; purgeArchive then removes it for good (and the S3
+  // file of a CloudFile, unless a ParishRecord still points at it).
+  // Never archived: PaymentRecord, AccessLog, ParishSettings, Donation,
+  // TwoFactor, ConsentRecord. Parishioners get no access: cancelling their own
+  // request is not archived.
+  ArchivedItem: a.model({
+    sourceModel: a.string().required(),  // 'ParishRecord', 'Announcement', 'CloudFile', ...
+    sourceId: a.string().required(),     // the id the record had; reused when restored
+    label: a.string().required(),        // 'Announcement — Easter Schedule'
+    snapshot: a.json().required(),       // the whole row as JSON text (stay under DynamoDB's 400 KB item limit)
+    filePath: a.string(),                // CloudFile only: the S3 object to remove when purged
+    deletedBy: a.string(),               // 'Maria Cruz · Head Admin'
+    deletedAt: a.datetime().required(),
+    purgeAfter: a.datetime().required(), // deletedAt + 30 days
+  }).authorization((allow) => [
+    allow.groups(['admin', 'staff', 'itech']).to(['create', 'read', 'update', 'delete']),
+    allow.groups(['media']).to(['create', 'delete']),  // Media can delete things but cannot browse the bin
+  ]),
 
   Role: a.model({
     role: a.string().required(),
@@ -924,6 +950,7 @@ const schema = a.schema({
       date: a.string(),
       anonymous: a.boolean(),
       referenceNumber: a.string(),
+      goalId: a.string(),   // DonationGoal.id; the frontend sends it only when Donation.goalId is in amplify_outputs.json
     })
     .returns(a.json())
     .handler(a.handler.function(submitDonationFn))
@@ -990,6 +1017,15 @@ const schema = a.schema({
     .handler(a.handler.function(submitCertificateRequestFn))
     .authorization(allow => [allow.authenticated()]),
 
+  // The caller's released certificate, with the SYSTEM GENERATED watermark drawn
+  // on the server. { success, data: { path, url, systemGenerated } } or
+  // { success: false, error }. See functions/view-certificate.
+  viewCertificate: a.query()
+    .arguments({ requestId: a.string().required() })
+    .returns(a.json())
+    .handler(a.handler.function(viewCertificateFn))
+    .authorization(allow => [allow.authenticated()]),
+
   // ---------- Parish-wide summaries (no contact details) ----------
 
   // Honor roll: [{ name, key, streak }] — donors with 3+ consecutive months of
@@ -999,7 +1035,9 @@ const schema = a.schema({
     .handler(a.handler.function(faithfulGivers))
     .authorization(allow => [allow.authenticated()]),
 
-  // [{ purpose, total }] — sum of Donation.amount per purpose. No names.
+  // [{ purpose, total, goalId? }] — sum of Donation.amount, grouped by goalId when
+  // a donation has one (purpose is then the goal's current name), else by purpose.
+  // Always an array. No names.
   donationTotals: a.query()
     .returns(a.json())
     .handler(a.handler.function(donationTotals))
@@ -1092,6 +1130,8 @@ const schema = a.schema({
   allow.resource(submitCertificateRequestFn).to(['query', 'mutate']),
   allow.resource(voidUnpaid).to(['query', 'mutate']),
   allow.resource(loginCodeFn).to(['query', 'mutate']),
+  allow.resource(purgeArchive).to(['query', 'mutate']),
+  allow.resource(viewCertificateFn).to(['query']),
 ]);
 
 export type Schema = ClientSchema<typeof schema>;

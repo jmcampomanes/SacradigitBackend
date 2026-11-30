@@ -1,5 +1,8 @@
 import { defineStorage } from '@aws-amplify/backend';
 
+/** See 'certificateUploads/*' below. Keep true until the viewCertificate frontend is live. */
+const PARISHIONERS_READ_CERTIFICATE_UPLOADS = true;
+
 export const storage = defineStorage({
   name: 'sacradigitFiles',
   access: (allow) => ({
@@ -14,11 +17,22 @@ export const storage = defineStorage({
     'cloudFiles/*': [
       allow.groups(['admin', 'staff', 'itech', 'media']).to(['read', 'write', 'delete']),
     ],
-    // Finished certificates; parishioners open their own from My Requests.
+    // Finished certificates. Parishioners still read here only until the new
+    // frontend is live: it opens certificates through viewCertificate (a watermarked
+    // copy made on the server), after which parishioner read must go. Flip
+    // PARISHIONERS_READ_CERTIFICATE_UPLOADS to false THEN, not before: the old
+    // frontend's "View Certificate" stops working the moment this is deployed as false.
     'certificateUploads/*': [
-      allow.authenticated.to(['read']),
+      ...(PARISHIONERS_READ_CERTIFICATE_UPLOADS ? [allow.authenticated.to(['read'])] : []),
       allow.groups(['admin']).to(['read', 'write', 'delete']),
       allow.groups(['staff']).to(['read', 'write']), // Secretary: no delete
+    ],
+    // Watermarked copies made by viewCertificate (written by the function, removed
+    // after a day, see backend.ts). A parishioner is handed a signed link by the
+    // function and needs no read here: IAM can't match a file name to their user id,
+    // so any rule for them would open every parishioner's copy.
+    'certificateViews/*': [
+      allow.groups(['admin', 'staff']).to(['read']),
     ],
     // Profile photos — each signed-in identity only reaches its own folder.
     // Staff accounts sign in through their Cognito group's IAM role (e.g. the
